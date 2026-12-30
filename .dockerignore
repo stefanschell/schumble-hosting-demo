@@ -1,9 +1,11 @@
 .git
 .gitignore
 __pycache__/
-*.pyc
+*.py[cod]
+.DS_Store
 data/
 .env
+*.bin
 README.md
 LICENSE
 test_app.py

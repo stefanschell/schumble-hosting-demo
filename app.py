@@ -7,10 +7,13 @@ in seconds. Demonstrates every piece of the Schumble Sites contract:
 - Serves HTTP 200 on / and /health
 - Persists state in SQLite under /data (falls back to ./data when run locally)
 - Reads optional runtime environment variables (APP_TITLE)
+- Ships an opt-in backup script at /usr/local/bin/schumble-backup (backup.py)
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import html
 import json
 import os
@@ -49,14 +52,20 @@ class Store:
         self._lock = threading.Lock()
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        conn.execute("PRAGMA busy_timeout=30000")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS counters (
@@ -361,6 +370,8 @@ def render_page(store: Store, *, port: int) -> str:
         <dd>Python {html.escape(py_version, quote=True)} ({html.escape(platform.machine(), quote=True)})</dd>
         <dt>Health check</dt>
         <dd><a href="/health">/health</a></dd>
+        <dt>Backup script</dt>
+        <dd><code>/usr/local/bin/schumble-backup</code></dd>
       </dl>
     </section>
   </main>
@@ -473,8 +484,12 @@ def main() -> None:
     host, port = server.server_address[:2]
     print(f"Listening on http://{host}:{port}", flush=True)
 
+    shutting_down = threading.Event()
+
     def handle_signal(signum: int, _frame: object) -> None:
-        print(f"Received signal {signum}, shutting down...", flush=True)
+        if shutting_down.is_set():
+            return
+        shutting_down.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, handle_signal)
@@ -483,6 +498,8 @@ def main() -> None:
     try:
         server.serve_forever()
     finally:
+        if shutting_down.is_set():
+            print("Shutting down cleanly...", flush=True)
         server.server_close()
 
 

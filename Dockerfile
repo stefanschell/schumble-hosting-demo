@@ -11,6 +11,8 @@ RUN useradd --create-home --uid 1000 app \
     && chown app:app /data
 
 COPY --chown=app:app app.py ./
+COPY backup.py /usr/local/bin/schumble-backup
+RUN chmod +x /usr/local/bin/schumble-backup
 
 USER app
 

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import os
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -12,6 +16,9 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from app import create_server
+
+REPO_ROOT = Path(__file__).resolve().parent
+BACKUP_SCRIPT = REPO_ROOT / "backup.py"
 
 
 class StarterAppTests(unittest.TestCase):
@@ -101,6 +108,57 @@ class StarterAppTests(unittest.TestCase):
                 os.environ.pop("APP_TITLE", None)
             else:
                 os.environ["APP_TITLE"] = old
+
+    def test_backup_script_snapshots_live_wal_db(self) -> None:
+        first_line = BACKUP_SCRIPT.read_text(encoding="utf-8").splitlines()[0]
+        self.assertEqual(first_line, "#!/usr/bin/env python3")
+
+        self._request("POST", "/increment")
+        self._request("POST", "/increment")
+        self._request("POST", "/notes", {"body": "Backup round-trip note"})
+
+        env = {**os.environ, "DATA_DIR": str(self.data_dir)}
+        proc = subprocess.run(
+            [sys.executable, str(BACKUP_SCRIPT)],
+            env=env,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", errors="replace"))
+        self.assertEqual(proc.stderr, b"")
+        self.assertGreater(len(proc.stdout), 0)
+
+        restored_path = self.data_dir / "restored.db"
+        restored_path.write_bytes(gzip.decompress(proc.stdout))
+
+        conn = sqlite3.connect(restored_path)
+        try:
+            clicks = conn.execute(
+                "SELECT value FROM counters WHERE name = 'clicks'"
+            ).fetchone()[0]
+            notes = [
+                row[0] for row in conn.execute("SELECT body FROM notes ORDER BY id").fetchall()
+            ]
+        finally:
+            conn.close()
+
+        self.assertEqual(clicks, 2)
+        self.assertEqual(notes, ["Backup round-trip note"])
+
+    def test_backup_script_fails_loudly_when_db_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as empty_dir:
+            env = {**os.environ, "DATA_DIR": empty_dir}
+            proc = subprocess.run(
+                [sys.executable, str(BACKUP_SCRIPT)],
+                env=env,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, b"")
+            self.assertFalse((Path(empty_dir) / "app.db").exists())
 
 
 if __name__ == "__main__":
